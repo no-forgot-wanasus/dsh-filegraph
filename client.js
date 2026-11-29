@@ -39,6 +39,7 @@ window.__ModuleLoader__.load({
       ['左键拖节点', '摆位置'],
       ['左键拖空白', '平移画布'],
       ['左键拖输出端口 → 输入端口', '连一条关系'],
+      ['左键拖同一个端口', '同口多条线（分叉 / 汇入，不自动拆口）'],
       ['左键拖过线', '什么都不做（剪线要按 Ctrl）'],
       // 组合键
       ['Shift + 左键点节点', '多选 / 取消多选'],
@@ -53,10 +54,10 @@ window.__ModuleLoader__.load({
       ['Esc', '关弹窗 / 退出节点组 / 关面板'],
       // 右键
       ['右键节点', '打开节点组 / 解散 / 重命名 / 删除 / 再放同名'],
-      ['右键组输入·组输出', '每个关系一个端口'],
+      ['右键组输入·组输出', '把同口多条线拆成每口一条'],
       ['右键线', '改动作词 / 删除这条关系'],
       ['右键端口名', '重命名端口 / 删除端口'],
-      ['右键空白', '添加节点 / 添加节点组 / 退出节点组'],
+      ['右键空白', '添加节点 / 添加节点组 / 添加输入节点 / 添加输出节点 / 退出节点组'],
       // 其它
       ['左键拖端口到节点框上', '连一条关系'],
       ['滚轮', '缩放（不设上限）'],
@@ -767,32 +768,21 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 一根线一个端口：多端口节点（节点组 / 组输入 / 组输出）上，同一个口被几条线共用时，
-     * 按出现顺序把它们摊到不同端口 —— 旧数据没存端口的也能立刻显示成"分开的"。
+     * 端口对齐：关系存的就是端口号，一个端口可以接多条关系（同口分叉 / 同口汇入都行）。
+     * 只把超出节点现有端口数的脏数据夹回最后一个口，免得线落到框外。
      */
-    function spreadPorts(flows, kindOf) {
-      const kindOfNode = (id) => kindOf.get(id) || ''
-      const multiOut = (id) => kindOfNode(id) === 'group' || kindOfNode(id) === 'input'
-      const multiIn = (id) => kindOfNode(id) === 'group' || kindOfNode(id) === 'output'
-      const usedOut = new Map()
-      const usedIn = new Map()
-      const take = (map, id, want) => {
-        const used = map.get(id) || new Set()
-        let port = Math.max(0, Number(want) || 0)
-        if (used.has(port)) {
-          port = 0
-          while (used.has(port)) port += 1
-        }
-        used.add(port)
-        map.set(id, used)
-        return port
+    function alignPorts(flows, portCount) {
+      const clamp = (id, side, want) => {
+        const n = Math.max(0, Math.round(Number(want) || 0))
+        const room = portCount.get(id) && portCount.get(id)[side]
+        return room && room > 0 ? Math.min(n, room - 1) : n
       }
       return (flows || []).map((flow) => ({
         id: flow.id,
         from: 'f:' + flow.fromId,
         to: 'f:' + flow.toId,
-        fromPort: multiOut(flow.fromId) ? take(usedOut, flow.fromId, flow.fromPort) : (flow.fromPort || 0),
-        toPort: multiIn(flow.toId) ? take(usedIn, flow.toId, flow.toPort) : (flow.toPort || 0),
+        fromPort: clamp(flow.fromId, 'out', flow.fromPort),
+        toPort: clamp(flow.toId, 'in', flow.toPort),
         verb: flow.verb || '',
         kind: 'verb',
       }))
@@ -1629,7 +1619,32 @@ window.__ModuleLoader__.load({
         }),
       )
         const upstream = edges.filter((edge) => edge.to === item.id).map((edge) => ({ label: (byId.get(edge.from) || {}).label || edge.from, verb: edge.verb || '' }))
+        // 输出（到哪去）：这个节点没出线时，沿链路往上游找同名的、本身有出线的节点，
+        // 把它的出线信息照抄过来显示 —— 只显示，不建关系、不画线、不改数据。
+        const filledDownstream = () => {
+          if (item.kind !== 'node') return null
+          const outgoingOf = (id) => edges.filter((edge) => edge.from === id)
+          const seen = new Set([item.id])
+          let queue = edges.filter((edge) => edge.to === item.id).map((edge) => edge.from)
+          while (queue.length > 0) {
+            const next = []
+            for (const from of queue) {
+              if (seen.has(from)) continue
+              seen.add(from)
+              const node = byId.get(from)
+              if (!node) continue
+              const out = outgoingOf(from)
+              if (node.label === item.label && out.length > 0) {
+                return out.map((edge) => ({ label: (byId.get(edge.to) || {}).label || edge.to, verb: edge.verb || '' }))
+              }
+              for (const edge of edges) if (edge.to === from) next.push(edge.from)
+            }
+            queue = next
+          }
+          return null
+        }
         const downstream = edges.filter((edge) => edge.from === item.id).map((edge) => ({ label: (byId.get(edge.to) || {}).label || edge.to, verb: edge.verb || '' }))
+        const shownDownstream = downstream.length > 0 ? downstream : (filledDownstream() || [])
         return h('div',
         {
           style: { width: '100%', flex: '1 1 auto', minHeight: 0, padding: '12px 14px', overflowY: 'auto', background: 'var(--dsw-alias-bg-layer-1)', display: 'flex', flexDirection: 'column', gap: 8, },
@@ -1677,9 +1692,9 @@ window.__ModuleLoader__.load({
                   h('div', { key: 'up:' + row.label, style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '← ' + row.label + (row.verb ? '（' + row.verb + '）' : '')),
                 ),
             h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, '输出（到哪去）'),
-            downstream.length === 0
+            shownDownstream.length === 0
               ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '（无）')
-              : downstream.map((row) =>
+              : shownDownstream.map((row) =>
                   h('div', { key: 'down:' + row.label, style: { fontSize: 11, color: 'var(--dsw-alias-label-primary)' } }, '→ ' + row.label + (row.verb ? '（' + row.verb + '）' : '')),
                 ),
           ),
@@ -1895,11 +1910,11 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 端口规则（照 use 里那张流程）：
+     * 端口规则（组内这一层）：
      * ① 没线接入 → 端口清除（内部线、外面线都没有才算没接入）；
      * ② 输入口（线从上一级进来）→ 名字按规则变：默认名换成上一节点名（灰线功能）；
      * ③ 输出口（线往外走）→ 默认名称（输出 / 输出 N），不拿节点名乱猜。
-     * 用户自己改过的名字一律不动。
+     * 一个端口可以接多条关系（端口号不拆开）；用户自己改过的名字一律不动。
      */
     function applyPortRules(groupId, draft) {
       const names = groupPortNames(groupId)
@@ -2007,13 +2022,15 @@ window.__ModuleLoader__.load({
     }
 
     function startRenameNode(item) {
-      if (item.kind === 'input' || item.kind === 'output') {
+      const gid = openGroupId()
+      const bare = String(item.id || '').replace(/^f:/, '')
+      if (gid && (bare === 'gin' || bare === 'gout')) {
         state.notice = '组输入/组输出是保留节点，不能改名'
         notify()
         return
       }
-      const gid = openGroupId()
-      state.renameTarget = { kind: 'node', id: item.id, groupId: gid, name: item.label }
+      // 画布上的 id 带 'f:' 前缀；组内改名按裸 id 在 group.nodes 里找，先剥掉
+      state.renameTarget = { kind: 'node', id: bare, groupId: gid, name: item.label }
       state.renameDraft = item.label || ''
       state.ctxMenu = null
       notify()
@@ -2312,7 +2329,8 @@ window.__ModuleLoader__.load({
       return { x: startX, y: startY }
     }
 
-    async function addNode() {
+    /** 加节点：不带 kind = 普通节点；'input' = 只有输出接口，'output' = 只有输入接口（只在主画布加）。 */
+    async function addNode(kind) {
       const gid = openGroupId()
       if (gid) {
         const group = ((state.data && state.data.groups) || {})[gid]
@@ -2322,25 +2340,38 @@ window.__ModuleLoader__.load({
         editGroup(gid, (draft) => {
           draft.nodes.push({
             id: 'gn' + Date.now().toString(36),
-            name: '节点 ' + count,
-            kind: 'node',
+            name: kind === 'input' ? '输入' : kind === 'output' ? '输出' : '节点 ' + count,
+            kind: kind === 'input' ? 'input' : kind === 'output' ? 'output' : 'node',
             x: spot.x,
             y: spot.y,
-            inputs: ['输入'],
-            outputs: ['输出'],
+            inputs: kind === 'input' ? [] : ['输入'],
+            outputs: kind === 'output' ? [] : ['输出'],
           })
         })
         state.newNode = ''
-        state.notice = '已往节点组里加了一个节点'
+        state.notice = kind === 'input' ? '已往节点组里加了一个输入节点' : kind === 'output' ? '已往节点组里加了一个输出节点' : '已往节点组里加了一个节点'
         notify()
         return
       }
-      const name = String(state.newNode || '').trim()
       const spot = freeSpotNear(178, 34)
       try {
-        await postJson('/filegraph/node', { name, x: spot.x, y: spot.y })
+        const payload = { name: kind ? '' : String(state.newNode || '').trim(), x: spot.x, y: spot.y }
+        if (kind) payload.kind = kind
+        const json = await postJson('/filegraph/node', payload)
+        // 旧宿主不认 kind：会建成普通节点（两边都有口）。发现没按 kind 建，就把刚建的删掉，不留假节点。
+        if (kind) {
+          const created = ((json && json.flowNodes) || []).find((node) => node.id === (json && json.added))
+          if (!created || created.kind !== kind) {
+            if (json && json.added) await postJson('/filegraph/remove-node', { id: json.added })
+            state.notice = ''
+            state.error = '宿主还是旧版本：输入/输出节点要重载插件（或完全退出 DSH）后才生效'
+            await load(undefined)
+            notify()
+            return
+          }
+        }
         state.newNode = ''
-        state.notice = '已添加节点'
+        state.notice = kind === 'input' ? '已添加输入节点' : kind === 'output' ? '已添加输出节点' : '已添加节点'
         await load(undefined)
         notify()
       } catch (error) {
@@ -2449,9 +2480,8 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 组输入 / 组输出：一个端口只走一条关系。
-     * 同一端口上挂了第二条关系时，就再加一个端口（名字取对端节点名），后面的关系挪过去。
-     * 原来的端口留给外面那条灰线——它的名字（上一节点名）不动。
+     * 组输入 / 组输出：把挤在一个端口上的多条关系拆到各占一个口（可选动作，不自动做）。
+     * 一个端口本来就允许多条关系；这个菜单只给想要"一根线一个口"的人用。
      */
     function splitPortsInDraft(draft, which, seedName) {
       const node = (draft.nodes || []).find((item) => item.id === which)
@@ -2611,20 +2641,22 @@ window.__ModuleLoader__.load({
           }))
           const positions = {}
           for (const node of group.nodes || []) positions['f:' + node.id] = { x: node.x || 0, y: node.y || 0 }
-          const innerKind = new Map((group.nodes || []).map((node) => [node.id, node.kind]))
-          const edgeList = spreadPorts(group.flows || [], innerKind)
+          const innerPorts = new Map((group.nodes || []).map((node) => [node.id, { in: (node.inputs || []).length, out: (node.outputs || []).length }]))
+          const edgeList = alignPorts(group.flows || [], innerPorts)
           return { items: list, edges: edgeList, positions, inGroup: true }
         }
         const groups = (data && data.groups) || {}
         const list = (data.flowNodes || []).map((node) => {
           const def = groups[node.id]
+          // 输入 / 输出 是端点节点：只有一侧接口（输入=只有出线口，输出=只有入线口）
+          const kind = node.kind === 'group' ? 'group' : node.kind === 'input' ? 'input' : node.kind === 'output' ? 'output' : 'node'
           return {
             id: 'f:' + node.id,
             nodeId: node.id,
             label: node.name,
-            kind: node.kind === 'group' ? 'group' : 'node',
-            inputs: def ? (def.inputs || []) : [''],
-            outputs: def ? (def.outputs || []) : [''],
+            kind,
+            inputs: def ? (def.inputs || []) : kind === 'input' ? [] : [''],
+            outputs: def ? (def.outputs || []) : kind === 'output' ? [] : [''],
             group: '关系',
             groupRank: 0,
             color: '#64748b',
@@ -2638,8 +2670,8 @@ window.__ModuleLoader__.load({
           const base = (data.flowPositions || {})[item.nodeId] || { x: 80, y: 80 }
           positions[item.id] = { x: base.x, y: base.y }
         }
-        const kindOf = new Map(list.map((item) => [item.nodeId, item.kind]))
-        const edgeList = spreadPorts(data.flows || [], kindOf)
+        const portCounts = new Map(list.map((item) => [item.nodeId, { in: (item.inputs || []).length, out: (item.outputs || []).length }]))
+        const edgeList = alignPorts(data.flows || [], portCounts)
         return { items: list, edges: edgeList, positions, inGroup: false }
       }, [data, current.groupStack, group])
 
@@ -2818,25 +2850,26 @@ window.__ModuleLoader__.load({
       /** 右键菜单：节点 / 连线 / 空白三套。 */
       const openNodeMenu = (node, x, y) => {
         const inGroup = !!group
+        // 组输入/组输出是保留节点（组内固定那两个），不是新加的「输入/输出」端点节点
+        const bareId = String(node.id || '').replace(/^f:/, '')
+        const reserved = inGroup && (bareId === 'gin' || bareId === 'gout')
+        const ioNode = node.kind === 'input' || node.kind === 'output'
         const items = []
         if (node.kind === 'group') {
           items.push({ label: '打开节点组', onClick: () => openGroupNode(node.id) })
           items.push({ label: '解散节点组', onClick: () => void ungroupNode(node.nodeId) })
         }
-        if (node.kind === 'input' && inGroup) {
-          items.push({ label: '每个关系一个端口', onClick: () => splitGroupPorts(group.id, 'gin') })
+        if (ioNode && inGroup && (bareId === 'gin' || bareId === 'gout')) {
+          items.push({ label: '每个关系一个端口', onClick: () => splitGroupPorts(group.id, bareId === 'gin' ? 'gin' : 'gout') })
         }
-        if (node.kind === 'output' && inGroup) {
-          items.push({ label: '每个关系一个端口', onClick: () => splitGroupPorts(group.id, 'gout') })
-        }
-        if (node.kind !== 'input' && node.kind !== 'output') {
+        if (!reserved) {
           items.push({ label: '重命名', onClick: () => startRenameNode(node) })
         }
         if (node.kind === 'group') {
           items.push({ label: '改节点组名字', onClick: () => startRenameGroup(node.nodeId) })
           if (!inGroup) items.push({ label: '删除节点组', danger: true, onClick: () => void deleteGroup(node.nodeId) })
         }
-        if (node.kind !== 'input' && node.kind !== 'output') {
+        if (!reserved) {
           items.push({
             label: '再放一个同名节点',
             onClick: () => {
@@ -2871,6 +2904,8 @@ window.__ModuleLoader__.load({
           items: withGroupExit([
             { label: '添加节点', onClick: () => void addNode() },
             { label: '添加节点组', onClick: () => void addGroupNode() },
+            { label: '添加输入节点', onClick: () => void addNode('input') },
+            { label: '添加输出节点', onClick: () => void addNode('output') },
             ...((state.picked || []).length > 0
               ? [{ label: '把框选的 ' + state.picked.length + ' 个节点收进节点组', onClick: () => void wrapSelection() }]
               : []),
@@ -3273,10 +3308,7 @@ window.__ModuleLoader__.load({
                               toPort: toPort || 0,
                               verb: '',
                             })
-                            // 组输入/组输出一个端口只走一条关系：被占了就再加一个端口
-                            const portNames = groupPortNames(group.id)
-                            splitPortsInDraft(draft, 'gin', portNames.into)
-                            splitPortsInDraft(draft, 'gout', portNames.outOf)
+                            // 一个端口可以接多条关系：不再自动拆出新端口
                           })
                           state.notice = '已连上一条关系'
                           notify()

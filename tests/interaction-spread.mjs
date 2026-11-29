@@ -1,5 +1,5 @@
-// 交互测试（需要 jsdom）：组端口「一根线一个口」
-//   老数据里几条线都没存端口（fromPort/toPort 缺省）时，画面上也必须摊到不同端口，不能挤在一个点。
+// 交互测试（需要 jsdom）：一个端口可以接多条关系
+//   同一个端口上的多条线画在同一个接入点（分叉/汇入都允许）；不同端口各画各的位置。
 // 用法：node tests/interaction-spread.mjs "<react 所在 node_modules 目录>"
 import fs from 'node:fs'
 import path from 'node:path'
@@ -41,13 +41,13 @@ const fixture = {
     { id: gid, name: '节点组 1', kind: 'group' },
     { id: 'c', name: 'C', kind: 'node' },
   ],
-  // 三条出边、两条入边都没写端口（老数据就是这样）
+  // 出线：o1/o2 共用端口 0，o3 走端口 1；入线：i1/i2 都进端口 0
   flows: [
-    { id: 'i1', fromId: 'a', toId: gid, verb: '' },
-    { id: 'i2', fromId: 'b', toId: gid, verb: '' },
-    { id: 'o1', fromId: gid, toId: 'c', verb: '' },
-    { id: 'o2', fromId: gid, toId: 'c', verb: '' },
-    { id: 'o3', fromId: gid, toId: 'a', verb: '' },
+    { id: 'i1', fromId: 'a', toId: gid, fromPort: 0, toPort: 0, verb: '' },
+    { id: 'i2', fromId: 'b', toId: gid, fromPort: 0, toPort: 0, verb: '' },
+    { id: 'o1', fromId: gid, toId: 'c', fromPort: 0, toPort: 0, verb: '' },
+    { id: 'o2', fromId: gid, toId: 'a', fromPort: 0, toPort: 0, verb: '' },
+    { id: 'o3', fromId: gid, toId: 'c', fromPort: 1, toPort: 0, verb: '' },
   ],
   flowPositions: { a: { x: 40, y: 0 }, b: { x: 40, y: 160 }, [gid]: { x: 380, y: 60 }, c: { x: 760, y: 60 } },
   nodeNotes: {},
@@ -56,11 +56,11 @@ const fixture = {
       id: gid,
       name: '节点组 1',
       note: '',
-      inputs: ['上一级输入端', '该级输入端', '输入 3'],
-      outputs: ['输入线', '输出线', '输出 3'],
+      inputs: ['上一级输入端', '该级输入端'],
+      outputs: ['输出线', '输出 2'],
       nodes: [
-        { id: 'gin', name: '组输入', kind: 'input', x: 0, y: 60, inputs: [], outputs: ['上一级输入端', '该级输入端', '输入 3'] },
-        { id: 'gout', name: '组输出', kind: 'output', x: 620, y: 60, inputs: ['输入线', '输出线', '输出 3'], outputs: [] },
+        { id: 'gin', name: '组输入', kind: 'input', x: 0, y: 60, inputs: [], outputs: ['上一级输入端', '该级输入端'] },
+        { id: 'gout', name: '组输出', kind: 'output', x: 620, y: 60, inputs: ['输出线', '输出 2'], outputs: [] },
       ],
       flows: [],
       notes: {},
@@ -104,15 +104,18 @@ const ends = () => [...document.querySelectorAll('path[stroke="transparent"]')].
 const all = ends()
 check('5 条关系都画出来了', all.length === 5, String(all.length))
 
-// 从组出发的三条：起点 y 必须三个不同
-const outs = all.filter((e) => Math.abs(e.x1 - 380 - 200) < 2) // 组 x=380 + 宽度 200
-const outYs = new Set(outs.map((e) => Math.round(e.y1)))
-check('组的三条出线起点各不相同', outYs.size === 3, JSON.stringify([...outYs]))
+// 出线：起点 x = 组 x(380) + 宽度 200
+const outs = all.filter((e) => Math.abs(e.x1 - (380 + 200)) < 2)
+const outYs = outs.map((e) => Math.round(e.y1))
+check('组的三条出线都从组上出发', outs.length === 3, JSON.stringify(outYs))
+check('共用端口 0 的两条出线起点相同', outYs[0] === outYs[1], JSON.stringify(outYs))
+check('端口 1 的出线画在另一个位置', outYs[2] !== outYs[0], JSON.stringify(outYs))
 
-// 进组的两条：终点 y 也必须两个不同
+// 入线：终点 x = 组 x(380)
 const ins = all.filter((e) => Math.abs(e.x2 - 380) < 2)
-const inYs = new Set(ins.map((e) => Math.round(e.y2)))
-check('组的两条入线终点各不相同', inYs.size === 2, JSON.stringify([...inYs]))
+const inYs = ins.map((e) => Math.round(e.y2))
+check('组的两条入线都进到组上', ins.length === 2, JSON.stringify(inYs))
+check('同一个输入口的两条线终点相同', inYs[0] === inYs[1], JSON.stringify(inYs))
 
 console.log(fail.length === 0 ? 'ALL OK' : 'FAILED: ' + fail.join(' / '))
 process.exit(fail.length === 0 ? 0 : 1)

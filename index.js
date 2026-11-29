@@ -944,7 +944,7 @@ function buildDrawio(flowNodes, flows, knownPositions, groups, notes) {
   for (const node of Array.isArray(flowNodes) ? flowNodes : []) {
     if (!node || !node.id || ids.has(node.id)) continue
     ids.add(node.id)
-    nodes.push({ id: node.id, name: String(node.name || node.id), kind: node.kind === 'group' ? 'group' : 'node' })
+    nodes.push({ id: node.id, name: String(node.name || node.id), kind: node.kind === 'group' ? 'group' : node.kind === 'input' ? 'input' : node.kind === 'output' ? 'output' : 'node' })
   }
   const edges = []
   for (const flow of Array.isArray(flows) ? flows : []) {
@@ -1006,7 +1006,9 @@ function buildDrawio(flowNodes, flows, knownPositions, groups, notes) {
     const style =
       node.kind === 'group'
         ? 'rounded=1;whiteSpace=wrap;html=1;fillColor=#1d4ed8;fontColor=#ffffff;strokeColor=#1d4ed8;'
-        : 'rounded=1;whiteSpace=wrap;html=1;'
+        : node.kind === 'input' || node.kind === 'output'
+          ? 'rounded=1;whiteSpace=wrap;html=1;fillColor=#2f6f4f;fontColor=#ffffff;strokeColor=#3f8f63;fgKind=' + node.kind + ';'
+          : 'rounded=1;whiteSpace=wrap;html=1;'
     const geo = '<mxGeometry x="' + pos.x + '" y="' + pos.y + '" width="170" height="' + heightOf(node) + '" as="geometry"/>'
     const cell = '<mxCell style="' + style + '" vertex="1" parent="1">' + geo + '</mxCell>'
     const note = notes && typeof notes === 'object' ? notes[node.name] : ''
@@ -1019,8 +1021,11 @@ function buildDrawio(flowNodes, flows, knownPositions, groups, notes) {
   }
   edges.forEach((edge, index) => {
     const edgeId = edge.id ? String(edge.id) : 'fe' + (index + 1)
+    // 端口号跟着线写进样式（fgFromPort / fgToPort）：一个口可以挂多条线，重读画布要能认回原口
+    const fromPort = Math.max(0, Math.round(Number(edge.fromPort) || 0))
+    const toPort = Math.max(0, Math.round(Number(edge.toPort) || 0))
     cells.push(
-      '<mxCell id="' + esc(edgeId) + '" value="' + esc(edge.verb || '') + '" style="endArrow=classic;html=1;rounded=0;" edge="1" parent="1" source="' + esc(edge.fromId) + '" target="' + esc(edge.toId) + '">' +
+      '<mxCell id="' + esc(edgeId) + '" value="' + esc(edge.verb || '') + '" style="endArrow=classic;html=1;rounded=0;fgFromPort=' + fromPort + ';fgToPort=' + toPort + ';" edge="1" parent="1" source="' + esc(edge.fromId) + '" target="' + esc(edge.toId) + '">' +
         '<mxGeometry relative="1" as="geometry"/></mxCell>',
     )
   })
@@ -1190,7 +1195,13 @@ function parseDrawio(rawText) {
       const label = strip(decode(attr(open, 'data-uvalue') || attr(open, 'value')).split('\n')[0])
       const name = label.slice(0, 300) || id
       const style = attr(open, 'style')
-      const kind = /fillColor=#1d4ed8/i.test(style) ? 'group' : 'node'
+      const kind = /fgKind=input/i.test(style)
+        ? 'input'
+        : /fgKind=output/i.test(style)
+          ? 'output'
+          : /fillColor=#1d4ed8/i.test(style)
+            ? 'group'
+            : 'node'
       vertices.set(id, { id, name, kind })
       nodes.push({ id, name, kind })
       const note = strip(decode(attr(open, 'data-unote')))
@@ -1203,18 +1214,29 @@ function parseDrawio(rawText) {
       }
     }
     if (/edge="1"/.test(open)) {
+      const style = attr(open, 'style')
+      // 老图里没有端口号（fgFromPort/fgToPort 缺省）：留空，交给端口规则按顺序各占一个口
+      const portOf = (name) => {
+        const m = style.match(new RegExp(name + '=(\\d+)'))
+        return m ? Math.max(0, Math.round(Number(m[1]))) : null
+      }
       edges.push({
         id: attr(open, 'id'),
         source: attr(open, 'source'),
         target: attr(open, 'target'),
         verb: strip(decode(attr(open, 'value'))),
+        fromPort: portOf('fgFromPort'),
+        toPort: portOf('fgToPort'),
       })
     }
   }
   const flows = []
   for (const edge of edges) {
     if (!vertices.has(edge.source) || !vertices.has(edge.target)) continue
-    flows.push({ id: edge.id || undefined, fromId: edge.source, toId: edge.target, verb: edge.verb })
+    const flow = { id: edge.id || undefined, fromId: edge.source, toId: edge.target, verb: edge.verb }
+    if (edge.fromPort !== null) flow.fromPort = edge.fromPort
+    if (edge.toPort !== null) flow.toPort = edge.toPort
+    flows.push(flow)
   }
   return { nodes, flows, positions, notes, nodeCount: vertices.size, edgeCount: flows.length }
 }
@@ -1225,7 +1247,7 @@ function reconcileCanvas(graph, parsed) {
   const nodes = (parsed.nodes || []).map((node) => ({
     id: node.id,
     name: node.name,
-    kind: groups[node.id] || node.kind === 'group' ? 'group' : 'node',
+    kind: groups[node.id] || node.kind === 'group' ? 'group' : node.kind === 'input' ? 'input' : node.kind === 'output' ? 'output' : 'node',
   }))
   // 画布上标成节点组、但内部数据丢了（比如只留下 .drawio）：补一个空组，右键还能打开
   for (const node of nodes) {
@@ -1265,6 +1287,64 @@ function reconcileCanvas(graph, parsed) {
   graph.groups = groups
 }
 
+/**
+ * 组端口规则（主画布这一层）：一个端口可以接多条关系（同口分叉 / 同口汇入都行）。
+ * 存的端口号照用；老图没存端口号时按出现顺序各占一个口，端口名沿用原规则
+ * （组输入口没名字时用上一节点名，输出口用默认名）。
+ */
+function normalizeGroupPorts(graph, gid) {
+  const group = (graph.groups || {})[gid]
+  if (!group) return
+  const nodeName = (id) => {
+    const hit = (graph.flowNodes || []).find((node) => node.id === id)
+    return (hit && hit.name) || ''
+  }
+  const flows = graph.flows || []
+  const doSide = (side) => {
+    const sideIn = side === 'in'
+    const list = sideIn ? (group.inputs = Array.isArray(group.inputs) ? group.inputs : []) : (group.outputs = Array.isArray(group.outputs) ? group.outputs : [])
+    const rows = flows.filter((flow) => (sideIn ? flow.toId === gid : flow.fromId === gid))
+    const key = sideIn ? 'toPort' : 'fromPort'
+    const used = new Set()
+    for (const flow of rows) {
+      const stored = Number(flow[key])
+      let port
+      if (Number.isFinite(stored)) {
+        // 存了端口号：原样用（多条线可以共用一个口）；超出端口数的脏数据夹回最后一个口
+        port = Math.max(0, Math.round(stored))
+        if (list.length > 0) port = Math.min(port, list.length - 1)
+      } else {
+        // 老数据没存端口号：按出现顺序各占一个口
+        port = 0
+        while (used.has(port)) port += 1
+      }
+      used.add(port)
+      while (list.length <= port) list.push('')
+      if (!String(list[port] || '').trim()) {
+        const label = sideIn ? nodeName(flow.fromId) : ''
+        list[port] = label ? label.slice(0, 60) : (sideIn ? '输入 ' : '输出 ') + (port + 1)
+      }
+      flow[key] = port
+    }
+    if (list.length === 0) list.push(sideIn ? '输入' : '输出')
+    // 末端空口：已接的口都在，再加一个空口方便继续拉新线（同一个口本身也能再接多条）
+    else if (rows.length > 0 && used.has(list.length - 1)) list.push((sideIn ? '输入 ' : '输出 ') + (list.length + 1))
+    if (sideIn) group.inputs = list
+    else group.outputs = list
+  }
+  doSide('in')
+  doSide('out')
+  // 组内部的 组输入 / 组输出 跟着对外端口走
+  for (const inner of group.nodes || []) {
+    if (inner.id === 'gin') inner.outputs = (group.inputs || []).slice()
+    if (inner.id === 'gout') inner.inputs = (group.outputs || []).slice()
+  }
+}
+
+function normalizeAllGroupPorts(graph) {
+  for (const gid of Object.keys(graph.groups || {})) normalizeGroupPorts(graph, gid)
+}
+
 /** 路径没写后缀就补 .drawio：不然能存出个没后缀的文件，「打开」框里又只列 .drawio，找不回来。 */
 function withDrawioExt(value) {
   const target = String(value || '').trim()
@@ -1301,6 +1381,8 @@ async function syncDrawio(current) {
   // drawioMtime 为 0 表示这次是宿主第一次读这个文件，那是基线，不记版本。
   const previous = graph.drawioMtime ? JSON.stringify(graph) : ''
   reconcileCanvas(graph, parsed)
+  // 画布重读后把组端口认回来（存了端口号的照旧，老数据按顺序各占一个口）
+  normalizeAllGroupPorts(graph)
   if (previous && previous !== JSON.stringify(graph)) await pushUndoSnapshot(previous, target.graphFile)
   graph.drawioMtime = info.mtimeMs
   graph.updatedAt = Date.now()
@@ -1634,7 +1716,7 @@ export function apply(ctx, config = {}) {
       }
       const parsed = parseDrawio(text)
       const nodes = parsed.nodes.map((n) => ({ id: n.id, name: n.name, kind: n.kind }))
-      const flows = parsed.flows.map((f) => ({ id: f.id, fromId: f.fromId, toId: f.toId, verb: f.verb || '' }))
+      const flows = parsed.flows.map((f) => ({ id: f.id, fromId: f.fromId, toId: f.toId, fromPort: f.fromPort, toPort: f.toPort, verb: f.verb || '' }))
       const notes = { ...parsed.notes }
       const positions = { ...parsed.positions }
       const aliases = new Map()
@@ -2032,6 +2114,8 @@ export function apply(ctx, config = {}) {
 
   /** 把内存里的画布写回 .drawio（这是"这份图"的文件）。 */
   async function writeCanvas(graph, current, active) {
+    // 先把组端口认好再写：端口号要跟着线写进 .drawio，重读时才不会挤回第一个口
+    normalizeAllGroupPorts(graph)
     const file = currentDrawioPath(current, active.root)
     await fsp.mkdir(path.dirname(file), { recursive: true })
     await fsp.writeFile(file, buildDrawio(graph.flowNodes || [], graph.flows || [], graph.flowPositions || {}, graph.groups || {}, graph.nodeNotes || {}), 'utf8')
@@ -2117,58 +2201,6 @@ export function apply(ctx, config = {}) {
       }
     }
     return { x: 60 + taken.length * 24, y: 60 + taken.length * 24 }
-  }
-
-  /**
-   * 组端口规则（主画布这一层）：一个端口只走一条关系，并且保持 n+1
-   * （n 条已接 + 1 个空口）。组输入口没名字时用上一节点名，输出口用默认名。
-   */
-  function normalizeGroupPorts(graph, gid) {
-    const group = (graph.groups || {})[gid]
-    if (!group) return
-    const nodeName = (id) => {
-      const hit = (graph.flowNodes || []).find((node) => node.id === id)
-      return (hit && hit.name) || ''
-    }
-    const flows = graph.flows || []
-    const doSide = (side) => {
-      const sideIn = side === 'in'
-      const list = sideIn ? (group.inputs = Array.isArray(group.inputs) ? group.inputs : []) : (group.outputs = Array.isArray(group.outputs) ? group.outputs : [])
-      const rows = flows.filter((flow) => (sideIn ? flow.toId === gid : flow.fromId === gid))
-      const key = sideIn ? 'toPort' : 'fromPort'
-      const used = new Set()
-      for (const flow of rows) {
-        let port = Math.max(0, Number(flow[key]) || 0)
-        if (used.has(port)) {
-          port = 0
-          while (used.has(port)) port += 1
-        }
-        used.add(port)
-        while (list.length <= port) list.push('')
-        if (!String(list[port] || '').trim()) {
-          const label = sideIn ? nodeName(flow.fromId) : ''
-          list[port] = label ? label.slice(0, 60) : (sideIn ? '输入 ' : '输出 ') + (port + 1)
-        }
-        flow[key] = port
-      }
-      // 只在真接着外部线时才补末端空口（n+1）；用户/组内部声明的端口一个都不删
-      if (rows.length > 0 && (used.size === 0 || used.has(list.length - 1))) {
-        list.push((sideIn ? '输入 ' : '输出 ') + (list.length + 1))
-      }
-      if (sideIn) group.inputs = list
-      else group.outputs = list
-    }
-    doSide('in')
-    doSide('out')
-    // 组内部的 组输入 / 组输出 跟着对外端口走
-    for (const inner of group.nodes || []) {
-      if (inner.id === 'gin') inner.outputs = (group.inputs || []).slice()
-      if (inner.id === 'gout') inner.inputs = (group.outputs || []).slice()
-    }
-  }
-
-  function normalizeAllGroupPorts(graph) {
-    for (const gid of Object.keys(graph.groups || {})) normalizeGroupPorts(graph, gid)
   }
 
   function ensureCanvas(graph) {
@@ -2503,14 +2535,20 @@ export function apply(ctx, config = {}) {
   postRoute('/filegraph/node', async (req, res, body) => {
     await editGraph(res, async (graph, { current, active, entry }) => {
       ensureCanvas(graph)
+      // 节点类型：普通节点 / 输入（只有输出接口）/ 输出（只有输入接口）
+      const kind = body.kind === 'input' ? 'input' : body.kind === 'output' ? 'output' : 'node'
       let name = String(body.name || '').trim().slice(0, 300)
       if (!name) {
-        let index = (graph.flowNodes || []).length + 1
-        while (graph.flowNodes.some((node) => node.name === '节点 ' + index)) index += 1
-        name = '节点 ' + index
+        if (kind === 'input') name = '输入'
+        else if (kind === 'output') name = '输出'
+        else {
+          let index = (graph.flowNodes || []).length + 1
+          while (graph.flowNodes.some((node) => node.name === '节点 ' + index)) index += 1
+          name = '节点 ' + index
+        }
       }
       const id = nextNodeId(graph)
-      graph.flowNodes.push({ id, name, kind: 'node' })
+      graph.flowNodes.push({ id, name, kind })
       const x = Number(body.x)
       const y = Number(body.y)
       graph.flowPositions[id] = Number.isFinite(x) && Number.isFinite(y) ? { x: Math.round(x), y: Math.round(y) } : freeSpot(graph)
@@ -3115,6 +3153,7 @@ export function apply(ctx, config = {}) {
     const entry = await graphFor(target.graphFile, target.root)
     const graph = entry.graph
     reconcileCanvas(graph, parsed)
+    normalizeAllGroupPorts(graph)
     graph.updatedAt = Date.now()
     await flushGraph(entry, target.graphFile)
     current.projects[target.root] = {

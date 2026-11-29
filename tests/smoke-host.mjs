@@ -107,6 +107,17 @@ d = await data()
 const back = (d.flows || []).find((flow) => flow.id === flowAB.id)
 assert('长动作词不截断', back && back.verb === longVerb, JSON.stringify(back && back.verb))
 
+// 端点节点：输入（只有输出接口）/ 输出（只有输入接口），kind 要能写进 .drawio 再读回来
+const ni = await step('node 输入', '/filegraph/node', { kind: 'input', x: 80, y: 600 })
+const idIn = ni.json && ni.json.added
+const no = await step('node 输出', '/filegraph/node', { kind: 'output', x: 900, y: 600 })
+const idOut = no.json && no.json.added
+d = await data()
+const nodeIn = (d.flowNodes || []).find((node) => node.id === idIn)
+const nodeOut = (d.flowNodes || []).find((node) => node.id === idOut)
+assert('输入节点 kind/默认名', nodeIn && nodeIn.kind === 'input' && nodeIn.name === '输入', JSON.stringify(nodeIn))
+assert('输出节点 kind/默认名', nodeOut && nodeOut.kind === 'output' && nodeOut.name === '输出', JSON.stringify(nodeOut))
+
 // 节点组：创建 / 存内部 / 加端口 / 改名 / 保留 id
 const ng = await step('group create', '/filegraph/group', { action: 'create', name: '计算组' })
 const gid = ng.json && ng.json.created
@@ -150,12 +161,16 @@ assert('连到节点组', (d.flows || []).some((flow) => flow.fromId === idP && 
 const text = fs.readFileSync(drawio, 'utf8')
 assert('drawio 写了节点 id', text.includes('id="' + idA + '"') && text.includes('id="' + gid + '"'), '')
 assert('drawio 写了组样式', /fillColor=#1d4ed8/i.test(text), '')
+assert('drawio 写了输入/输出样式', /fgKind=input/i.test(text) && /fgKind=output/i.test(text), '')
 await step('import', '/filegraph/import', { path: drawio })
 d = await data()
 assert('重读后节点还在', (d.flowNodes || []).length >= 5, String((d.flowNodes || []).length))
 assert('重读后组还在', !!d.groups[gid], '')
 const gBack = d.groups[gid]
 assert('重读后组内部还在', gBack && gBack.nodes.some((n) => n.name === '分布点'), '')
+const kindBack = (id) => ((d.flowNodes || []).find((node) => node.id === id) || {}).kind
+assert('重读后输入节点 kind 不丢', kindBack(idIn) === 'input', JSON.stringify(kindBack(idIn)))
+assert('重读后输出节点 kind 不丢', kindBack(idOut) === 'output', JSON.stringify(kindBack(idOut)))
 
 await step('note', '/filegraph/note', { name: 'A', text: '备注内容' })
 d = await data()
@@ -238,7 +253,7 @@ assert('节点组可以放进节点组', !!(innerGroupNode && innerGroupNode.kin
 assert('嵌套组端口保留', !!(innerGroupNode && innerGroupNode.inputs.join(',') === '送进去,输入 2'), JSON.stringify(innerGroupNode && innerGroupNode.inputs))
 assert('原组数据还在', !!d.groups[wgid], '')
 
-// 同一个组输入口被两条线接 → 自动拆开，并保持 n+1（多留一个空口）
+// 同一个组输入口被两条线接 → 两条线都留在同一个口，不自动拆端口（另留一个空口）
 const gNew = (await step('make group for ports', '/filegraph/group', { action: 'create', name: '端口组' })).json.created
 const gpA = (await step('node for group port A', '/filegraph/node', { name: 'GPA' })).json.added
 const gpB = (await step('node for group port B', '/filegraph/node', { name: 'GPB' })).json.added
@@ -248,9 +263,17 @@ await step('touch group', '/filegraph/group', { action: 'rename', id: gNew, name
 d = await data()
 const gpPorts = d.groups[gNew]
 const inFlows = (d.flows || []).filter((f) => f.toId === gNew)
-assert('同一个输入口的两条线被拆成两个口', new Set(inFlows.map((f) => f.toPort)).size === inFlows.length, JSON.stringify(inFlows.map((f) => f.toPort)))
-assert('组输入保持 n+1（已接 + 一个空口）', gpPorts.inputs.length === inFlows.length + 1, JSON.stringify(gpPorts.inputs))
+assert('同一输入口的两条线都还在端口 0', inFlows.length === 2 && inFlows.every((f) => f.toPort === 0), JSON.stringify(inFlows.map((f) => f.toPort)))
+assert('组输入 = 1 个已接 + 1 个空口', gpPorts.inputs.length === 2, JSON.stringify(gpPorts.inputs))
 assert('组输出也留了空口', gpPorts.outputs.length === 1, JSON.stringify(gpPorts.outputs))
+
+// 同一输出口分叉两条线：也都留在端口 0
+await step('edge from group port 0', '/filegraph/edge', { fromId: gNew, toId: gpA, fromPort: 0 })
+await step('edge from group port 0 again', '/filegraph/edge', { fromId: gNew, toId: gpB, fromPort: 0 })
+d = await data()
+const outFlows = (d.flows || []).filter((f) => f.fromId === gNew)
+assert('同一输出口的两条线都还在端口 0', outFlows.length === 2 && outFlows.every((f) => f.fromPort === 0), JSON.stringify(outFlows.map((f) => f.fromPort)))
+assert('组输出 = 1 个已接 + 1 个空口', d.groups[gNew].outputs.length === 2, JSON.stringify(d.groups[gNew].outputs))
 
 // 解散节点组（嵌套）：外层组解散 → 里面的节点组回到顶层，组数据还在
 await step('ungroup outer', '/filegraph/group', { action: 'ungroup', id: outerId })
@@ -258,6 +281,15 @@ d = await data()
 assert('解散外层组：组节点回到顶层', (d.flowNodes || []).some((n) => n.id === wgid && n.kind === 'group'), '')
 assert('解散后原组数据还在', !!d.groups[wgid], '')
 assert('解散后外层组已删除', !d.groups[outerId], '')
+
+// 端口号写进 .drawio：重读后两条线还是同一个口
+const drawioAfterPorts = d.settings.drawioFile
+const drawioText = fs.readFileSync(drawioAfterPorts, 'utf8')
+assert('.drawio 写了端口号', /fgFromPort=\d+/.test(drawioText) && /fgToPort=0/.test(drawioText), drawioText.match(/fgFromPort=\d+;fgToPort=\d+/)?.[0] || 'none')
+await step('import after ports', '/filegraph/import', { path: drawioAfterPorts })
+d = await data()
+const inFlows2 = (d.flows || []).filter((f) => f.toId === gNew)
+assert('重读 .drawio 后两条线仍在同一个输入口', inFlows2.length === 2 && inFlows2.every((f) => f.toPort === 0), JSON.stringify(inFlows2.map((f) => f.toPort)))
 
 // 解散节点组（顶层）：跨边界的线按端口接回外部
 await step('reset before ungroup', '/filegraph/reset', {})
